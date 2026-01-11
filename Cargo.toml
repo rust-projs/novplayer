@@ -1,0 +1,58 @@
+[package]
+name = "novplayer"
+version = "0.1.0"
+edition = "2021"
+authors = ["NovPlayer Team"]
+description = "A modern, cross-platform media player inspired by KMPlayer"
+license = "MIT"
+repository = "https://github.com/novplayer/novplayer"
+keywords = ["media", "player", "video", "audio", "mpv"]
+categories = ["multimedia", "gui"]
+
+[dependencies]
+# UI Framework - iced with wgpu renderer for GPU acceleration
+iced = { version = "0.13", features = ["tokio", "image", "svg"] }
+
+# Async runtime
+tokio = { version = "1.42", features = ["full"] }
+
+# libmpv bindings for media playback
+libmpv2 = "4.0"
+
+# Serialization for config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# File dialogs
+rfd = "0.14"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+thiserror = "2.0"
+anyhow = "1.0"
+
+# Time formatting
+chrono = "0.4"
+
+# Directory paths
+dirs = "5.0"
+
+# Image handling for thumbnails
+image = "0.25"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 0
+
+[[bin]]
+name = "novplayer"
+path = "src/main.rs"
