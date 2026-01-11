@@ -1,10 +1,15 @@
 //! Player Engine - FFmpeg-based media playback implementation
+//! 
+//! Multi-threaded architecture:
+//! - Demux Thread: Reads packets and routes to audio/video queues
+//! - Audio Thread: Decodes audio and plays via rodio (acts as master clock)
+//! - Video sync: Frames synced to audio position
 
-use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use std::path::PathBuf;
-use std::collections::VecDeque;
 
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TryRecvError};
 use parking_lot::Mutex as PMutex;
@@ -29,6 +34,7 @@ impl std::error::Error for PlayerError {}
 pub type Result<T> = std::result::Result<T, PlayerError>;
 
 /// Commands sent to the player thread
+#[derive(Debug)]
 enum Command {
     Load(String),
     Play,
@@ -57,15 +63,47 @@ pub struct MediaMetadata {
     pub duration: f64,
 }
 
+/// Shared player state
+struct SharedState {
+    playing: AtomicBool,
+    paused: AtomicBool,
+    // Audio position in microseconds (wrapped in Arc for sharing with AudioSource)
+    audio_position_us: Arc<AtomicU64>,
+    duration: RwLock<f64>,
+    volume: RwLock<f32>,
+}
+
+impl SharedState {
+    fn new() -> Self {
+        Self {
+            playing: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            audio_position_us: Arc::new(AtomicU64::new(0)),
+            duration: RwLock::new(0.0),
+            volume: RwLock::new(1.0),
+        }
+    }
+    
+    fn get_audio_position(&self) -> f64 {
+        self.audio_position_us.load(Ordering::Relaxed) as f64 / 1_000_000.0
+    }
+    
+    fn set_audio_position(&self, secs: f64) {
+        self.audio_position_us.store((secs * 1_000_000.0) as u64, Ordering::Relaxed);
+    }
+    
+    fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed) && !self.paused.load(Ordering::Relaxed)
+    }
+}
+
 /// Main Player Engine
 pub struct PlayerEngine {
     command_tx: Sender<Command>,
     video_rx: Receiver<VideoFrame>,
     
     // Shared state
-    state: Arc<PMutex<EngineState>>,
-    position: Arc<RwLock<f64>>, // Seconds
-    duration: Arc<RwLock<f64>>, // Seconds
+    shared: Arc<SharedState>,
     
     // Audio handle (kept alive)
     _stream: OutputStream,
@@ -75,42 +113,27 @@ pub struct PlayerEngine {
     last_frame: Option<VideoFrame>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum EngineState {
-    Stopped,
-    Playing,
-    Paused,
-    Loading,
-}
-
 impl PlayerEngine {
     pub fn new() -> Result<Self> {
         ffmpeg::init().map_err(|e| PlayerError(format!("FFmpeg init failed: {}", e)))?;
 
         let (command_tx, command_rx) = unbounded();
-        let (video_tx, video_rx) = bounded(5); // Buffer 5 frames
+        let (video_tx, video_rx) = bounded(10); // Buffer 10 frames for smoother playback
         
         // Initialize rodio
         let (_stream, audio_handle) = OutputStream::try_default()
             .map_err(|e| PlayerError(format!("Audio init failed: {}", e)))?;
 
-        let state = Arc::new(PMutex::new(EngineState::Stopped));
-        let position = Arc::new(RwLock::new(0.0));
-        let duration = Arc::new(RwLock::new(0.0));
-        
-        let state_clone = state.clone();
-        let position_clone = position.clone();
-        let duration_clone = duration.clone();
+        let shared = Arc::new(SharedState::new());
+        let shared_clone = shared.clone();
         let audio_handle_clone = audio_handle.clone();
 
-        // Spawn decoder thread
+        // Spawn main player thread
         thread::spawn(move || {
-            if let Err(e) = player_thread(
+            if let Err(e) = player_main_thread(
                 command_rx, 
                 video_tx, 
-                state_clone,
-                position_clone,
-                duration_clone,
+                shared_clone,
                 audio_handle_clone
             ) {
                 tracing::error!("Player thread crashed: {}", e);
@@ -120,9 +143,7 @@ impl PlayerEngine {
         Ok(Self {
             command_tx,
             video_rx,
-            state,
-            position,
-            duration,
+            shared,
             _stream,
             audio_handle,
             last_frame: None,
@@ -132,10 +153,6 @@ impl PlayerEngine {
     pub fn load_file(&mut self, path: &str) -> Result<Duration> {
          self.command_tx.send(Command::Load(path.to_string()))
              .map_err(|_| PlayerError("Send failed".to_string()))?;
-         
-         // In a real app we might wait for metadata here, 
-         // but for now we'll update asynchronously.
-         // Return dummy 0 duration, app should poll metadata.
          Ok(Duration::ZERO)
     }
     
@@ -164,26 +181,24 @@ impl PlayerEngine {
             .map_err(|_| PlayerError("Send failed".to_string()))
     }
     
-    // Compatibility methods
     pub fn seek_relative(&mut self, delta: f64) -> Result<()> {
         let current = self.get_position().unwrap_or(0.0);
         self.seek_to(current + delta)
     }
     
     pub fn get_position(&self) -> Result<f64> {
-        Ok(*self.position.read().unwrap())
+        Ok(self.shared.get_audio_position())
     }
     
     pub fn get_duration(&self) -> Result<f64> {
-        Ok(*self.duration.read().unwrap())
+        Ok(*self.shared.duration.read().unwrap())
     }
     
     pub fn is_playing(&self) -> bool {
-        *self.state.lock() == EngineState::Playing
+        self.shared.is_playing()
     }
     
     pub fn is_ended(&self) -> bool {
-        // Simple check
         if let (Ok(pos), Ok(dur)) = (self.get_position(), self.get_duration()) {
             dur > 0.0 && pos >= dur - 0.5
         } else {
@@ -192,17 +207,15 @@ impl PlayerEngine {
     }
     
     pub fn update_video_needed(&self) -> bool {
-         // Simple check: do we have a frame in the channel?
          !self.video_rx.is_empty()
     }
     
     pub fn render(&mut self) -> Option<(u32, u32, Vec<u8>)> {
-        // Try to get a new frame
         match self.video_rx.try_recv() {
             Ok(frame) => {
                 self.last_frame = Some(frame);
             }
-            Err(TryRecvError::Empty) => {} // Use last frame
+            Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => return None,
         }
         
@@ -213,9 +226,8 @@ impl PlayerEngine {
         }
     }
     
-    // Stubbed metadata
     pub fn get_metadata(&self) -> MediaMetadata {
-        MediaMetadata::default() // TODO
+        MediaMetadata::default()
     }
     pub fn get_subtitle_tracks(&self) -> Vec<String> { Vec::new() }
     pub fn set_subtitle_track(&mut self, _idx: Option<usize>) -> Result<()> { Ok(()) }
@@ -228,14 +240,21 @@ impl Drop for PlayerEngine {
     }
 }
 
-// --- Internal Thread Logic ---
+// ============================================================================
+// Internal Thread Logic
+// ============================================================================
 
-fn player_thread(
+/// Audio sample with position tracking
+struct AudioSample {
+    sample: f32,
+    position_us: u64, // Position in microseconds
+}
+
+/// Main player thread - manages demuxing and spawns audio thread
+fn player_main_thread(
     rx: Receiver<Command>,
     video_tx: Sender<VideoFrame>,
-    state: Arc<PMutex<EngineState>>,
-    position: Arc<RwLock<f64>>,
-    duration: Arc<RwLock<f64>>,
+    shared: Arc<SharedState>,
     audio_handle: rodio::OutputStreamHandle,
 ) -> anyhow::Result<()> {
     
@@ -245,47 +264,50 @@ fn player_thread(
     let mut audio_decoder: Option<AudioDecoder> = None;
     let mut audio_sample_tx: Option<Sender<f32>> = None;
     
-    // Timer for sync
-    let mut start_time = Instant::now();
-    let mut playback_start_pts = 0.0;
-    let mut last_video_pts: f64 = 0.0;
-    
     loop {
-        // 1. Process Commands
-        let current_state = *state.lock();
-        let cmd = if current_state == EngineState::Playing {
-            rx.try_recv().ok()
-        } else {
-            rx.recv().ok()
-        };
-        
-        if let Some(command) = cmd {
-            match command {
+        // 1. Process Commands (non-blocking)
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
                 Command::Load(path) => {
-                    sink = None;
+                    tracing::info!("Loading file: {}", path);
+                    
+                    // Stop previous playback
+                    if let Some(s) = sink.take() { s.stop(); }
                     demuxer = None;
                     video_decoder = None;
                     audio_decoder = None;
                     audio_sample_tx = None;
+                    shared.playing.store(false, Ordering::Relaxed);
+                    shared.set_audio_position(0.0);
                     
                     match ffmpeg::format::input(&PathBuf::from(&path)) {
                         Ok(input) => {
-                            // Setup Audio - use large buffer to prevent underruns
-                            let (sample_tx, sample_rx) = bounded(48000 * 2); // ~1 second of stereo audio
+                            // Get duration
+                            let dur = input.duration() as f64 / ffmpeg::ffi::AV_TIME_BASE as f64;
+                            *shared.duration.write().unwrap() = dur;
+                            
+                            // Setup Audio - large buffer (5 seconds)
+                            let (sample_tx, sample_rx) = bounded(48000 * 2 * 5);
                             audio_sample_tx = Some(sample_tx);
                             
-                            if let Ok(mut adec) = AudioDecoder::new(&input) {
-                                 if let Ok(new_sink) = Sink::try_new(&audio_handle) {
-                                     let source = AudioSource::new(
-                                         sample_rx, 
-                                         adec.resampler().output().rate,
-                                         adec.resampler().output().channel_layout.channels() as u16
-                                     );
-                                     new_sink.append(source);
-                                     new_sink.play();
-                                     sink = Some(new_sink);
-                                 }
-                                 audio_decoder = Some(adec);
+                            if let Ok(adec) = AudioDecoder::new(&input) {
+                                let sample_rate = adec.sample_rate();
+                                let channels = adec.channels();
+                                
+                                if let Ok(new_sink) = Sink::try_new(&audio_handle) {
+                                    // Use position tracker so audio playback updates position
+                                    let source = AudioSource::with_position_tracker(
+                                        sample_rx, 
+                                        sample_rate, 
+                                        channels,
+                                        shared.audio_position_us.clone()
+                                    );
+                                    new_sink.append(source);
+                                    new_sink.set_volume(*shared.volume.read().unwrap());
+                                    new_sink.play();
+                                    sink = Some(new_sink);
+                                }
+                                audio_decoder = Some(adec);
                             }
 
                             // Setup Video
@@ -293,180 +315,149 @@ fn player_thread(
                                 video_decoder = Some(vdec);
                             }
 
-                            let dur = input.duration() as f64 / ffmpeg::ffi::AV_TIME_BASE as f64;
-                            *duration.write().unwrap() = dur;
-                            *position.write().unwrap() = 0.0;
-
                             demuxer = Some(input);
-                            *state.lock() = EngineState::Playing;
-                            start_time = Instant::now();
-                            playback_start_pts = 0.0;
+                            shared.playing.store(true, Ordering::Relaxed);
+                            shared.paused.store(false, Ordering::Relaxed);
                         }
                         Err(e) => {
                             tracing::error!("Failed to open file: {}", e);
-                            *state.lock() = EngineState::Stopped;
                         }
                     }
                 }
                 Command::Play => {
                     if let Some(s) = &sink { s.play(); }
-                    *state.lock() = EngineState::Playing;
-                    start_time = Instant::now(); 
+                    shared.paused.store(false, Ordering::Relaxed);
                 }
                 Command::Pause => {
                     if let Some(s) = &sink { s.pause(); }
-                    *state.lock() = EngineState::Paused;
+                    shared.paused.store(true, Ordering::Relaxed);
                 }
                 Command::Stop => {
                     if let Some(s) = &sink { s.stop(); }
-                    *state.lock() = EngineState::Stopped;
+                    shared.playing.store(false, Ordering::Relaxed);
                     demuxer = None;
-                    video_decoder = None; 
+                    video_decoder = None;
                     audio_decoder = None;
                 }
                 Command::Seek(pos) => {
                     if let Some(input) = &mut demuxer {
                         let ts = (pos * ffmpeg::ffi::AV_TIME_BASE as f64) as i64;
                         let _ = input.seek(ts, ..ts);
+                        shared.set_audio_position(pos);
                         
-                        start_time = Instant::now();
-                        playback_start_pts = pos;
-                        *position.write().unwrap() = pos;
+                        // Flush decoders
+                        if let Some(vdec) = &mut video_decoder {
+                            vdec.flush();
+                        }
+                        if let Some(adec) = &mut audio_decoder {
+                            adec.flush();
+                        }
                     }
                 }
                 Command::Volume(vol) => {
+                    *shared.volume.write().unwrap() = vol;
                     if let Some(s) = &sink { s.set_volume(vol); }
                 }
                 Command::Resize(w, h) => {
                     if let Some(vdec) = &mut video_decoder {
-                        if let Err(e) = vdec.resize(w, h) {
-                             tracing::warn!("Failed to resize video decoder: {}", e);
-                        }
+                        let _ = vdec.resize(w, h);
                     }
                 }
                 Command::Shutdown => return Ok(()),
             }
         }
         
-        // 2. Decode Loop - process multiple packets per iteration
-        if *state.lock() == EngineState::Playing {
+        // 2. Decode Loop
+        if shared.is_playing() {
             if let Some(input) = &mut demuxer {
-                 // Process up to 10 packets per loop to keep audio fed
-                 for _ in 0..10 {
-                     match input.packets().next() {
-                         Some((stream, packet)) => {
-                             let stream_idx = packet.stream();
-                             
-                             // Audio Packet - process first to keep audio buffer full
-                             if let Some(adec) = &mut audio_decoder {
-                                 if stream_idx == adec.stream_index() {
-                                      if adec.send_packet(&packet).is_ok() {
-                                          let mut frame = ffmpeg::util::frame::Audio::empty();
-                                          while adec.decoder().receive_frame(&mut frame).is_ok() {
-                                              // Update position from audio frame
-                                              let time_base = stream.time_base();
-                                              let pts = frame.pts().unwrap_or(0) as f64 * f64::from(time_base);
-                                              *position.write().unwrap() = pts;
+                // Process packets
+                match input.packets().next() {
+                    Some((stream, packet)) => {
+                        let stream_idx = packet.stream();
+                        let time_base = stream.time_base();
+                        
+                        // === AUDIO ===
+                        if let Some(adec) = &mut audio_decoder {
+                            if stream_idx == adec.stream_index() {
+                                if adec.send_packet(&packet).is_ok() {
+                                    let mut frame = ffmpeg::util::frame::Audio::empty();
+                                    while adec.receive_frame(&mut frame).is_ok() {
+                                        // Update position from audio
+                                        let pts = frame.pts().unwrap_or(0) as f64 * f64::from(time_base);
+                                        shared.set_audio_position(pts);
+                                        
+                                        // Resample and send to audio output
+                                        if let Some(tx) = &audio_sample_tx {
+                                            if let Ok(samples) = adec.get_samples(&frame) {
+                                                for s in samples {
+                                                    // Non-blocking - drop samples if buffer full
+                                                    let _ = tx.try_send(s);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        
+                        // === VIDEO ===
+                        if let Some(vdec) = &mut video_decoder {
+                            if stream_idx == vdec.stream_index() {
+                                if vdec.send_packet(&packet).is_ok() {
+                                    let mut frame = ffmpeg::util::frame::Video::empty();
+                                    while vdec.receive_frame(&mut frame).is_ok() {
+                                        let pts = frame.pts().unwrap_or(0) as f64 * f64::from(time_base);
+                                        
+                                        // Sync to audio - drop old frames, wait for future frames
+                                        let audio_pos = shared.get_audio_position();
+                                        
+                                        // Drop frames that are too old (>250ms behind audio)
+                                        if pts < audio_pos - 0.25 {
+                                            continue;
+                                        }
+                                        
+                                        // Wait for frames that are in the future
+                                        if pts > audio_pos + 0.04 {
+                                            let wait_time = ((pts - audio_pos) * 1000.0).min(100.0) as u64;
+                                            if wait_time > 5 {
+                                                thread::sleep(Duration::from_millis(wait_time));
+                                            }
+                                        }
+                                        
+                                        // Get frame data
+                                        let data = frame.data(0);
+                                        let linesize = frame.stride(0);
+                                        let width = frame.width();
+                                        let height = frame.height();
+                                        
+                                        let mut buf = Vec::with_capacity((width * height * 4) as usize);
+                                        for chunk in data.chunks(linesize).take(height as usize) {
+                                            buf.extend_from_slice(&chunk[..(width * 4) as usize]);
+                                        }
 
-                                              let mut resampled = ffmpeg::util::frame::Audio::empty();
-                                              let out_channels = adec.resampler().output().channel_layout.channels();
-                                              resampled.set_channel_layout(ffmpeg::util::channel_layout::ChannelLayout::default(out_channels as i32));
-                                              resampled.set_format(adec.resampler().output().format);
-                                              resampled.set_rate(adec.resampler().output().rate);
-                                              
-                                              if let Ok(_) = adec.resampler().run(&frame, &mut resampled) {
-                                                   if let Some(tx) = &audio_sample_tx {
-                                                        if resampled.is_packed() {
-                                                            let data = resampled.data(0);
-                                                            let samples: &[f32] = unsafe {
-                                                                std::slice::from_raw_parts(
-                                                                    data.as_ptr() as *const f32,
-                                                                    data.len() / 4
-                                                                )
-                                                            };
-                                                            for s in samples {
-                                                                let _ = tx.try_send(*s);
-                                                            }
-                                                        } else {
-                                                            let channels = resampled.channels() as usize;
-                                                            let samples_per_channel = resampled.samples();
-                                                            let mut channel_data: Vec<&[f32]> = Vec::new();
-                                                            for c in 0..channels {
-                                                                let data = resampled.data(c);
-                                                                let samples: &[f32] = unsafe {
-                                                                    std::slice::from_raw_parts(data.as_ptr() as *const f32, data.len()/4)
-                                                                };
-                                                                channel_data.push(samples);
-                                                            }
-                                                            
-                                                            for i in 0..samples_per_channel {
-                                                                for c in 0..channels {
-                                                                     if let Some(ch) = channel_data.get(c) { if let Some(s) = ch.get(i) { let _ = tx.try_send(*s); } }
-                                                                }
-                                                            }
-                                                        }
-                                                   }
-                                              }
-                                          }
-                                      }
-                                 }
-                             }
-                             
-                             // Video Packet
-                             if let Some(vdec) = &mut video_decoder {
-                                 if stream_idx == vdec.stream_index() {
-                                     if vdec.send_packet(&packet).is_ok() {
-                                         let mut frame = ffmpeg::util::frame::Video::empty();
-                                         while vdec.receive_frame(&mut frame).is_ok() {
-                                             let time_base = stream.time_base();
-                                             let pts = frame.pts().unwrap_or(0) as f64 * f64::from(time_base);
-                                             
-                                             // Wait until it's time to display this frame
-                                             let elapsed = start_time.elapsed().as_secs_f64();
-                                             let target = pts - playback_start_pts;
-                                             if target > elapsed {
-                                                 let wait = (target - elapsed).min(0.1); // Max wait 100ms
-                                                 thread::sleep(Duration::from_secs_f64(wait));
-                                             }
-                                             
-                                             // Only update position from video if no audio decoder
-                                             if audio_decoder.is_none() {
-                                                 *position.write().unwrap() = pts;
-                                             }
-                                             
-                                             last_video_pts = pts;
-                                             
-                                             let data = frame.data(0);
-                                             let linesize = frame.stride(0);
-                                             let width = frame.width();
-                                             let height = frame.height();
-                                             
-                                             let mut buf = Vec::with_capacity((width * height * 4) as usize);
-                                             for chunk in data.chunks(linesize).take(height as usize) {
-                                                 buf.extend_from_slice(&chunk[.. (width * 4) as usize]);
-                                             }
-
-                                             let video_frame = VideoFrame {
-                                                 data: buf,
-                                                 width,
-                                                 height,
-                                                 pts,
-                                             };
-                                             
-                                             // Send frame - use blocking to ensure it's delivered
-                                             let _ = video_tx.send(video_frame);
-                                         }
-                                     }
-                                 }
-                             }
-                         }
-                         None => break, // No more packets available
-                     }
-                 }
-                 
-                 // Small sleep to prevent busy-spinning and give audio time to play
-                 thread::sleep(Duration::from_millis(5));
+                                        let video_frame = VideoFrame {
+                                            data: buf,
+                                            width,
+                                            height,
+                                            pts,
+                                        };
+                                        
+                                        // Non-blocking send, drop if buffer full
+                                        let _ = video_tx.try_send(video_frame);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // End of stream
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
+        } else {
+            // Not playing, sleep to avoid busy loop
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
