@@ -16,8 +16,17 @@ iced = { version = "0.13", features = ["tokio", "image", "svg"] }
 # Async runtime
 tokio = { version = "1.42", features = ["full"] }
 
-# libmpv bindings for media playback
-libmpv2 = "4.0"
+# FFmpeg bindings for media decoding
+ffmpeg-next = "7.0"
+
+# Audio playback
+rodio = "0.19"
+
+# Thread communication
+crossbeam-channel = "0.5"
+
+# Synchronization
+parking_lot = "0.12"
 
 # Serialization for config
 serde = { version = "1.0", features = ["derive"] }

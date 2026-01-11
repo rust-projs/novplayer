@@ -1,6 +1,6 @@
 //! Main Application State and Logic
 
-use iced::widget::{button, center, column, container, row, slider, text, Space};
+use iced::widget::{button, center, column, container, row, slider, text, Space, image};
 use iced::{keyboard, window, Color, Element, Length, Subscription, Task, Theme};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -44,6 +44,13 @@ pub struct NovPlayer {
     current_subtitle: Option<usize>,
     /// Error message to display
     error_message: Option<String>,
+    /// Video frame handle
+    video_handle: Option<image::Handle>,
+    /// Video buffer (BGRA)
+    video_buffer: Vec<u8>,
+    /// Window dimensions
+    width: u32,
+    height: u32,
 }
 
 /// Application messages
@@ -128,6 +135,10 @@ impl NovPlayer {
             subtitle_tracks: Vec::new(),
             current_subtitle: None,
             error_message: None,
+            video_handle: None,
+            video_buffer: Vec::new(),
+            width: 1280,
+            height: 720,
         };
 
         // If a file was provided via command line, load it
@@ -361,7 +372,11 @@ impl NovPlayer {
             }
 
             // Window events
-            Message::WindowResized(_, _) => {}
+            Message::WindowResized(w, h) => {
+                self.width = w;
+                self.height = h;
+                let _ = self.player.resize(w, h);
+            }
             Message::KeyPressed(key) => {
                 return self.handle_keyboard(key);
             }
@@ -369,11 +384,27 @@ impl NovPlayer {
             // Tick
             Message::Tick => {
                 if matches!(self.state, PlayerState::Playing(_)) {
+                    // Update position
                     if let Ok(pos) = self.player.get_position() {
                         self.position = pos;
                     }
+                    // Update duration (polling for async load)
+                    if let Ok(dur) = self.player.get_duration() {
+                         if dur > 0.0 && self.duration == 0.0 {
+                             self.duration = dur;
+                         }
+                    }
+                    // Update playback status
                     if self.player.is_ended() {
                         return self.update(Message::PlaybackEnded);
+                    }
+                    
+                    // Render video frame if needed
+                    if self.player.update_video_needed() {
+                        if let Some((w, h, data)) = self.player.render() {
+                            // Create handle from frame data with correct dimensions
+                            self.video_handle = Some(image::Handle::from_rgba(w, h, data));
+                        }
                     }
                 }
             }
@@ -393,7 +424,7 @@ impl NovPlayer {
 
     fn subscription(&self) -> Subscription<Message> {
         let tick = if matches!(self.state, PlayerState::Playing(_)) {
-            iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick)
+            iced::time::every(Duration::from_millis(16)).map(|_| Message::Tick)
         } else {
             Subscription::none()
         };
@@ -504,15 +535,27 @@ impl NovPlayer {
 
     /// Player view with video and controls
     fn view_player(&self) -> Element<Message> {
-        let video_area = container(
-            text("Video Area").size(24).style(|_theme: &Theme| text::Style {
+        let video_content: Element<Message> = if let Some(handle) = &self.video_handle {
+             image(handle.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(iced::ContentFit::Contain)
+                .into()
+        } else {
+             text("No Video").size(24).style(|_theme: &Theme| text::Style {
                 color: Some(Color::from_rgb(0.3, 0.3, 0.3)),
-            })
-        )
+            }).into()
+        };
+
+        let video_area = container(video_content)
         .width(Length::Fill)
         .height(Length::Fill)
         .center_x(Length::Fill)
-        .center_y(Length::Fill);
+        .center_y(Length::Fill)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Color::BLACK.into()),
+             ..Default::default()
+        });
 
         let controls = if self.show_controls {
             self.view_controls()
@@ -540,17 +583,17 @@ impl NovPlayer {
         
         // Play/Pause button
         let play_pause = button(
-            text(if is_playing { "⏸" } else { "▶" }).size(20)
+            text(if is_playing { "||" } else { ">" }).size(20)
         )
         .padding([8, 16])
         .on_press(Message::TogglePlayPause);
 
         // Previous/Next buttons
-        let prev = button(text("⏮").size(16))
+        let prev = button(text("|<").size(16))
             .padding([8, 12])
             .on_press(Message::PreviousTrack);
 
-        let next = button(text("⏭").size(16))
+        let next = button(text(">|").size(16))
             .padding([8, 12])
             .on_press(Message::NextTrack);
 
@@ -572,7 +615,7 @@ impl NovPlayer {
 
         // Volume
         let volume_icon = button(
-            text(if self.muted { "🔇" } else { "🔊" }).size(16)
+            text(if self.muted { "X" } else { "Vol" }).size(14)
         )
         .padding([8, 8])
         .on_press(Message::ToggleMute);
@@ -598,7 +641,7 @@ impl NovPlayer {
 
         // Fullscreen button
         let fullscreen_btn = button(
-            text(if self.fullscreen { "⊡" } else { "⛶" }).size(16)
+            text(if self.fullscreen { "[-]" } else { "[+]" }).size(14)
         )
         .padding([8, 12])
         .on_press(Message::ToggleFullscreen);

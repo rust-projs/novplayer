@@ -3,6 +3,8 @@
 mod engine;
 mod controls;
 mod equalizer;
+pub mod decoder;
+pub mod audio;
 
 pub use engine::PlayerEngine;
 pub use controls::PlaybackControls;
